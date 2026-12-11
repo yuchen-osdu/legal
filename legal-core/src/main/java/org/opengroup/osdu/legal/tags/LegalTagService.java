@@ -51,6 +51,15 @@ import static org.opengroup.osdu.legal.Constants.LEGAL_QUERY_API_FREE_TEXT_ATTRI
 @Service
 public class LegalTagService {
 
+  private static final Pattern BRACKETED_QUERY_PATTERN = Pattern.compile("\\[([^]]*)");
+
+  private enum QueryOperator {
+    UNION, INTERSECTION, ADD
+  }
+
+  private record QueryOperatorSelection(QueryOperator operator, String name) {
+  }
+
   PersistenceExceptionToAppExceptionMapper exceptionMapper;
   private final ILegalTagRepositoryFactory repositories;
   private final LegalTagConstraintValidator validator;
@@ -79,8 +88,8 @@ public class LegalTagService {
   public LegalTagDto create(LegalTagDto legalTagDto, String tenantName) {
     if (legalTagDto == null)
       return null;
-    validateExpirationDate(legalTagDto.getProperties().getExpirationDate());
     validator.isValidThrows(legalTagDto);
+    validateExpirationDate(legalTagDto.getProperties().getExpirationDate());
 
     ILegalTagRepository legalTagRepository = repositories.get(tenantName);
 
@@ -189,7 +198,7 @@ public class LegalTagService {
   }
 
   public LegalTagDto update(UpdateLegalTag newLegalTag, String tenantName) {
-    if (newLegalTag == null)
+    if (newLegalTag == null || tenantName == null || newLegalTag.getName() == null)
       return null;
     validateExpirationDate(newLegalTag.getExpirationDate());
     LegalTag currentLegalTag = getLegalTag(newLegalTag.getName(), tenantName);
@@ -197,10 +206,20 @@ public class LegalTagService {
       throw AppException.legalTagDoesNotExistError(newLegalTag.getName());
     }
 
-    currentLegalTag.getProperties().setContractId(newLegalTag.getContractId());
-    currentLegalTag.getProperties().setExpirationDate(newLegalTag.getExpirationDate());
-    currentLegalTag.getProperties().setExtensionProperties(newLegalTag.getExtensionProperties());
-    currentLegalTag.setDescription(newLegalTag.getDescription());
+    // Omitted fields keep their stored values. Explicit null for expirationDate
+    // also preserves it, so an existing date cannot be cleared.
+    if (newLegalTag.getContractId() != null) {
+      currentLegalTag.getProperties().setContractId(newLegalTag.getContractId());
+    }
+    if (newLegalTag.getExpirationDate() != null) {
+      currentLegalTag.getProperties().setExpirationDate(newLegalTag.getExpirationDate());
+    }
+    if (newLegalTag.getExtensionProperties() != null) {
+      currentLegalTag.getProperties().setExtensionProperties(newLegalTag.getExtensionProperties());
+    }
+    if (newLegalTag.getDescription() != null) {
+      currentLegalTag.setDescription(newLegalTag.getDescription());
+    }
     validator.isValidThrows(currentLegalTag);
 
     auditLogger.updatedLegalTagSuccess(Collections.singletonList(currentLegalTag.toString()));
@@ -304,78 +323,74 @@ public class LegalTagService {
   }
 
   private Collection<LegalTag> readInputAndSearch(QueryLegalTag searchQuery, Collection<LegalTag> legalTags) {
-
     List<String> queryList = searchQuery.getQueryList();
     int limit = searchQuery.getLimit();
-    List<String> operatorList = searchQuery.getOperatorList();
-    boolean intersection = false;
-    boolean union = true;
-    String first;
+    QueryOperatorSelection operatorSelection = resolveQueryOperator(searchQuery.getOperatorList());
 
-    Collection<LegalTag> matchedTagList = null;
-    ArrayList<Collection<LegalTag>> matchTagArrayList = new ArrayList<>();
+    List<Collection<LegalTag>> matchTagArrayList = new ArrayList<>();
 
     log.debug(String.format("DEBUG readInputAndSearch Search query %s %d", searchQuery.toString(), limit));
 
-    String extractedSearchQuery = null;
+    for (String query : queryList) {
+      if (query == null) {
+        throw new AppException(HttpStatus.SC_BAD_REQUEST, "Null Search Query", "Error Null Search Query");
+      }
+      String extractedSearchQuery = extractBracketedQuery(query);
+      matchTagArrayList.add(parseInputAndSearch(extractedSearchQuery, legalTags));
+    }
 
+    return combineMatchedTags(operatorSelection, matchTagArrayList);
+  }
+
+  private QueryOperatorSelection resolveQueryOperator(List<String> operatorList) {
     if (operatorList == null || operatorList.isEmpty()) {
-      intersection = false;
-      union = true;
-      first = LEGAL_QUERY_API_UNION_OPERATOR;
       log.debug("empty operator");
-    } else {
-      first = operatorList.iterator().next();
-      if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_INTERSECTION_OPERATOR)) {
-        intersection = true;
-        union = false;
-      } else if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_UNION_OPERATOR)) {
-        intersection = false;
-        union = true;
-      } else if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_ADD_OPERATOR)) {
-        intersection = false;
-        union = false;
-      } else {
-        log.info(String.format("invalid operator %s", first));
-        throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing operator list",
-            "Error parsing operator list, expected intersection or union");
+      return new QueryOperatorSelection(QueryOperator.UNION, LEGAL_QUERY_API_UNION_OPERATOR);
+    }
+    String first = operatorList.iterator().next();
+    if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_INTERSECTION_OPERATOR)) {
+      return new QueryOperatorSelection(QueryOperator.INTERSECTION, first);
+    }
+    if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_UNION_OPERATOR)) {
+      return new QueryOperatorSelection(QueryOperator.UNION, first);
+    }
+    if (StringUtils.containsAnyIgnoreCase(first, LEGAL_QUERY_API_ADD_OPERATOR)) {
+      return new QueryOperatorSelection(QueryOperator.ADD, first);
+    }
+    log.info(String.format("invalid operator %s", first));
+    throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing operator list",
+        "Error parsing operator list, expected intersection or union");
+  }
+
+  private static String extractBracketedQuery(String query) {
+    String extracted = query;
+    Matcher m = BRACKETED_QUERY_PATTERN.matcher(extracted);
+    while (m.find()) {
+      extracted = m.group(1);
+    }
+    return extracted;
+  }
+
+  private Collection<LegalTag> combineMatchedTags(
+      QueryOperatorSelection operatorSelection, List<Collection<LegalTag>> matchTagArrayList) {
+    return switch (operatorSelection.operator()) {
+      case UNION -> {
+        log.info(String.format("union %s", operatorSelection.name()));
+        yield matchTagArrayList.stream().flatMap(Collection::stream)
+            .collect(Collectors.toMap(LegalTag::getName, Function.identity(), (existing, replacement) -> existing))
+            .values();
       }
-    }
-
-    ListIterator<String> queryListIt = queryList.listIterator();
-
-    while (queryListIt.hasNext()) {
-
-      extractedSearchQuery = queryListIt.next();
-      Matcher m = Pattern.compile("\\[([^]]*)").matcher(extractedSearchQuery);
-      while (m.find()) {
-
-        extractedSearchQuery = m.group(1);
+      case INTERSECTION -> {
+        List<LegalTag> allTags = matchTagArrayList.stream().flatMap(Collection::stream).toList();
+        yield allTags.stream()
+            .collect(Collectors.groupingBy(LegalTag::getName))
+            .entrySet().stream()
+            .filter(entry -> entry.getValue().size() > 1)
+            .flatMap(entry -> entry.getValue().stream().limit(1))
+            .toList();
       }
-      matchedTagList = parseInputAndSearch(extractedSearchQuery, legalTags);
-      matchTagArrayList.add(matchedTagList);
-    }
-
-    if (union) {
-      log.info(String.format("union %s", first));
-      return matchTagArrayList.stream().flatMap(Collection::stream)
-          .collect(Collectors.toMap(LegalTag::getName, Function.identity(), (existing, replacement) -> existing))
-          .values();
-    } else if (intersection) {
-
-      List<LegalTag> allTags = matchTagArrayList.stream().flatMap(Collection::stream).toList();
-
-      return allTags.stream()
-          .collect(Collectors.groupingBy(LegalTag::getName))
-          .entrySet().stream()
-          .filter(entry -> entry.getValue().size() > 1)
-          .flatMap(entry -> entry.getValue().stream().limit(1))
-          .toList();
-
-    } else { // return add
-      return matchTagArrayList.stream().flatMap(Collection::stream).toList();
-    }
-
+      case ADD -> matchTagArrayList.stream().flatMap(Collection::stream).toList();
+    };
   }
 
   private Collection<LegalTag> parseInputAndSearch(
@@ -400,7 +415,16 @@ public class LegalTagService {
     if (searchQuery == null || searchQuery.equals("")) {
       log.error("Null query");
       throw new AppException(HttpStatus.SC_BAD_REQUEST, "Null Search Query", "Error Null Search Query");
-    } else if (searchQuery.contains(LEGAL_QUERY_API_ATTRIBUTE_SEPARATOR)) {
+    }
+
+    boolean isAttributeQuery = searchQuery.contains(LEGAL_QUERY_API_ATTRIBUTE_SEPARATOR);
+    boolean isDateBetweenQuery = !isAttributeQuery
+        && searchQuery.contains(LEGAL_QUERY_API_BETWEEN_START)
+        && searchQuery.contains(LEGAL_QUERY_API_BETWEEN_END)
+        && searchQuery.indexOf(LEGAL_QUERY_API_BETWEEN_START)
+            < searchQuery.lastIndexOf(LEGAL_QUERY_API_BETWEEN_END);
+
+    if (isAttributeQuery) {
       st = new StringTokenizer(searchQuery, LEGAL_QUERY_API_ATTRIBUTE_SEPARATOR);
       log.debug(String.format("DEBUG readInputAndSearch contains =, %s", searchQuery));
       int tokens = st.countTokens();
@@ -412,20 +436,32 @@ public class LegalTagService {
         throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing attribute query",
             "Error parsing attribute query, expected attribute=string");
       }
-    } else if (searchQuery.contains(LEGAL_QUERY_API_BETWEEN_START)) {
-      // date
+    } else if (isDateBetweenQuery) {
+      // date range: require matching '(' ... ')' before treating as between-query
       log.debug(String.format("DEBUG readInputAndSearch contains (), %s", searchQuery));
       searchedString = searchQuery.substring(searchQuery.indexOf(LEGAL_QUERY_API_BETWEEN_START) + 1,
           searchQuery.lastIndexOf(LEGAL_QUERY_API_BETWEEN_END));
 
       if (searchedString.contains(LEGAL_QUERY_API_QUERY_SEPARATOR)) {
         st = new StringTokenizer(searchedString, LEGAL_QUERY_API_QUERY_SEPARATOR);
+        if (st.countTokens() != 2) {
+          throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing date query",
+              "Error parsing date query, expected (fromDate,toDate)");
+        }
         fromDate = st.nextToken().trim();
         toDate = st.nextToken().trim();
+      } else {
+        throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing date query",
+            "Error parsing date query, expected (fromDate,toDate)");
       }
 
-      fromlocalDate = LocalDate.parse(fromDate);
-      toLocalDate = LocalDate.parse(toDate);
+      try {
+        fromlocalDate = LocalDate.parse(fromDate);
+        toLocalDate = LocalDate.parse(toDate);
+      } catch (Exception e) {
+        throw new AppException(HttpStatus.SC_BAD_REQUEST, "Error parsing date query",
+            "Error parsing date query, expected (yyyy-MM-dd,yyyy-MM-dd)", e);
+      }
 
     } else {
       log.debug(String.format("DEBUG readInputAndSearch contains free text search, %s", searchQuery));
@@ -436,9 +472,9 @@ public class LegalTagService {
     log.debug(String.format("DEBUG parseInputAndSearch pattern: %s attribute %s, %s", pattern, attribute, searchQuery));
     while (null != legaliterator && legaliterator.hasNext()) {
       LegalTag oneLegalTag = legaliterator.next();
-      if (searchQuery.contains(LEGAL_QUERY_API_ATTRIBUTE_SEPARATOR)) {
+      if (isAttributeQuery) {
         matchedTag = searchInLegalTag(attribute, pattern, oneLegalTag);
-      } else if (searchQuery.contains(LEGAL_QUERY_API_BETWEEN_START)) {
+      } else if (isDateBetweenQuery) {
         expirationDate = oneLegalTag.getProperties().getExpirationDate().toLocalDate();
         matchedTag = expirationDate.isAfter(fromlocalDate) && expirationDate.isBefore(toLocalDate);
       } else if (attribute.contains(LEGAL_QUERY_API_FREE_TEXT_ATTRIBUTE)) {
@@ -485,6 +521,14 @@ public class LegalTagService {
       }
       default -> {
         log.debug(String.format("Attribute from properties: %s", attribute));
+        // An unknown attribute is a legitimate input: the caller may be searching the
+        // extension properties, which searchInLegalTag falls back to when nothing matches.
+        // Reading it without this guard raises NotReadablePropertyException, which surfaces
+        // to the caller as HTTP 500 instead of an empty result.
+        if (!beanWrapper.isReadableProperty(attribute)) {
+          log.debug(String.format("Attribute is not a readable property: %s", attribute));
+          return false;
+        }
         Object value = beanWrapper.getPropertyValue(attribute);
         log.debug(String.format("Attribute from properties: %s, Value: %s", attribute, value));
         return (value instanceof String && StringUtils.containsAnyIgnoreCase(value.toString().trim(), pattern));
